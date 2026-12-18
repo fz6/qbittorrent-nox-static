@@ -1,48 +1,112 @@
 diff --git a/src/base/bittorrent/torrentimpl.cpp b/src/base/bittorrent/torrentimpl.cpp
-index 77d45eeb7..16aa87a5a 100644
+index 77d45eeb7..037deb350 100644
 --- a/src/base/bittorrent/torrentimpl.cpp
 +++ b/src/base/bittorrent/torrentimpl.cpp
-@@ -1798,18 +1798,35 @@ void TorrentImpl::applyFirstLastPiecePriority(const bool enabled)
-         const lt::download_priority_t piecePrio = LT::toNative(enabled ? DownloadPriority::Maximum : filePrio);
+@@ -1782,34 +1782,92 @@ void TorrentImpl::applyFirstLastPiecePriority(const bool enabled)
+ {
+     Q_ASSERT(hasMetadata());
+ 
+-    // Download first and last pieces first for every file in the torrent
+-
+     auto piecePriorities = std::vector<lt::download_priority_t>(m_torrentInfo.piecesCount(), LT::toNative(DownloadPriority::Ignored));
+ 
+-    // Updating file priorities is an async operation in libtorrent, when we just updated it and immediately query it
+-    // we might get the old/wrong values, so we rely on `updatedFilePrio` in this case.
++    constexpr qint64 HIGH_PRIO_HEAD_BYTES = 16LL * 1024 * 1024; // 16 MiB
++    constexpr qint64 HIGH_PRIO_TAIL_BYTES = 1LL * 1024 * 1024;  // 1 MiB
++
++    const qint64 pieceLen = pieceLength();
++    const lt::download_priority_t nativeMax = LT::toNative(DownloadPriority::Maximum);
++    const lt::download_priority_t nativeHigh = LT::toNative(DownloadPriority::High);
++    const lt::download_priority_t nativeIgnored = LT::toNative(DownloadPriority::Ignored);
++
++    // Sets `count` pieces starting at `start` (counting up) to `prio`
++    const auto fillHead = [&piecePriorities](const int start, const int count, const lt::download_priority_t prio)
++    {
++        for (int i = 0; i < count; ++i)
++            piecePriorities[start + i] = prio;
++    };
++
++    // Sets `count` pieces ending at `last` (counting down) to `prio`
++    const auto fillTail = [&piecePriorities](const int last, const int count, const lt::download_priority_t prio)
++    {
++        for (int i = 0; i < count; ++i)
++            piecePriorities[last - i] = prio;
++    };
++
++    const auto piecesFor = [pieceLen](const qint64 bytes)
++    {
++        return (bytes + pieceLen - 1) / pieceLen; // round up to whole pieces
++    };
++
+     for (qsizetype fileIndex = 0; fileIndex < m_filePriorities.size(); ++fileIndex)
+     {
+         const DownloadPriority filePrio = m_filePriorities[fileIndex];
+         if (filePrio <= DownloadPriority::Ignored)
+             continue;
+ 
+-        // Determine the priority to set
+-        const lt::download_priority_t piecePrio = LT::toNative(enabled ? DownloadPriority::Maximum : filePrio);
          const TorrentInfo::PieceRange pieceRange = m_torrentInfo.filePieces(fileIndex);
++        const int first = pieceRange.first();
++        const int last = pieceRange.last();
++        const int filePieceCount = last - first + 1;
++        const qint64 fileSizeBytes = fileSize(fileIndex);
++        const lt::download_priority_t nativeFilePrio = LT::toNative(filePrio);
  
 -        // worst case: AVI index = 1% of total file size (at the end of the file)
 -        const int numPieces = std::ceil(fileSize(fileIndex) * 0.01 / pieceLength());
 -        for (int i = 0; i < numPieces; ++i)
--        {
-+        const int filePieceCount = pieceRange.last() - pieceRange.first() + 1;
-+        const qint64 fileSizeBytes = fileSize(fileIndex);
++        const auto clampPieces = [filePieceCount](const qint64 n)
+         {
+-            piecePriorities[pieceRange.first() + i] = piecePrio;
+-            piecePriorities[pieceRange.last() - i] = piecePrio;
++            return static_cast<int>(std::min<qint64>(filePieceCount, n));
++        };
 +
-+        // Head: first 8% of the file, clamped to the number of pieces in the file
-+        const int headPieces = std::min(filePieceCount,
-+                                        static_cast<int>(std::ceil(fileSizeBytes * 0.08 / pieceLength())));
++        // Feature disabled: the whole file just gets its normal priority
++        if (!enabled)
++        {
++            fillHead(first, filePieceCount, nativeFilePrio);
++            continue;
++        }
 +
-+        // Tail: last 1% of the file (e.g. AVI index at the end), clamped likewise
-+        const int tailPieces = std::min(filePieceCount,
-+                                        static_cast<int>(std::ceil(fileSizeBytes * 0.01 / pieceLength())));
++        if (filePrio == DownloadPriority::Maximum)
++        {
++            // Max: first 8% and last 1% at max, middle ignored
++            const int headPieces = clampPieces(static_cast<qint64>(std::ceil(fileSizeBytes * 0.08 / pieceLen)));
++            const int tailPieces = clampPieces(static_cast<qint64>(std::ceil(fileSizeBytes * 0.01 / pieceLen)));
 +
-+        for (int i = 0; i < headPieces; ++i)
-             piecePriorities[pieceRange.first() + i] = piecePrio;
-+
-+        for (int i = 0; i < tailPieces; ++i)
-             piecePriorities[pieceRange.last() - i] = piecePrio;
--        }
++            fillHead(first, filePieceCount, nativeIgnored);
++            fillHead(first, headPieces, nativeMax);
++            fillTail(last, tailPieces, nativeMax);
+         }
++        else if (filePrio == DownloadPriority::High)
++        {
++            // High: first 16 MiB and last 1 MiB at max, middle ignored
++            const int headPieces = clampPieces(piecesFor(HIGH_PRIO_HEAD_BYTES));
++            const int tailPieces = clampPieces(piecesFor(HIGH_PRIO_TAIL_BYTES));
  
 -        const int firstPiece = pieceRange.first() + numPieces;
 -        const int lastPiece = pieceRange.last() - numPieces;
-+        // For MAX-priority files, leave the middle pieces ignored while first/last pieces are prioritized.
-+        // Otherwise, retain the file's normal priority.
-+        const lt::download_priority_t middlePrio =
-+            (enabled && (filePrio == DownloadPriority::Maximum))
-+                ? LT::toNative(DownloadPriority::Ignored)
-+                : LT::toNative(filePrio);
-+
-+        const int firstPiece = pieceRange.first() + headPieces;
-+        const int lastPiece = pieceRange.last() - tailPieces;
-+
-         for (int pieceIndex = firstPiece; pieceIndex <= lastPiece; ++pieceIndex)
+-        for (int pieceIndex = firstPiece; pieceIndex <= lastPiece; ++pieceIndex)
 -            piecePriorities[pieceIndex] = LT::toNative(filePrio);
-+            piecePriorities[pieceIndex] = middlePrio;
++            fillHead(first, filePieceCount, nativeIgnored);
++            fillHead(first, headPieces, nativeMax);
++            fillTail(last, tailPieces, nativeMax);
++        }
++        else
++        {
++            // Normal: first 5% max, next 5% high, last 1% max, remainder normal
++            const int maxHeadPieces = clampPieces(static_cast<qint64>(std::ceil(fileSizeBytes * 0.05 / pieceLen)));
++            const int highEndPieces = clampPieces(static_cast<qint64>(std::ceil(fileSizeBytes * 0.10 / pieceLen)));
++            const int tailPieces = clampPieces(static_cast<qint64>(std::ceil(fileSizeBytes * 0.01 / pieceLen)));
++
++            fillHead(first, filePieceCount, nativeFilePrio);                       // remainder: normal
++            fillHead(first, highEndPieces, nativeHigh);                            // first 10%: high
++            fillHead(first, maxHeadPieces, nativeMax);                             // first 5%: max (overrides)
++            fillTail(last, tailPieces, nativeMax);                                 // last 1%: max
++        }
      }
  
      m_nativeHandle.prioritize_pieces(piecePriorities);
